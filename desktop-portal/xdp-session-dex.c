@@ -81,6 +81,21 @@ xdp_session_dex_close (XdpSessionDex *session)
     dex_promise_resolve_boolean (session->close_promise, TRUE);
 }
 
+void
+xdp_session_dex_end (XdpSessionDex *session)
+{
+  g_auto(GVariantBuilder) details_builder =
+    G_VARIANT_BUILDER_INIT (G_VARIANT_TYPE_VARDICT);
+
+  if (!session->exported)
+    return;
+
+  xdp_dbus_session_emit_closed (XDP_DBUS_SESSION (session),
+                                g_variant_builder_end (&details_builder));
+  xdp_session_dex_close (session);
+  xdp_session_dex_emit_closed (session);
+}
+
 static gboolean
 xdp_session_dex_handle_close (XdpDbusSession        *object,
                               GDBusMethodInvocation *invocation)

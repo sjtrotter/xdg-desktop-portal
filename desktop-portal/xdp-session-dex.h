@@ -23,6 +23,8 @@ gboolean xdp_session_dex_is_closed (XdpSessionDex *session);
 
 void xdp_session_dex_close (XdpSessionDex *session);
 
+void xdp_session_dex_end (XdpSessionDex *session);
+
 XdpAppInfo * xdp_session_dex_get_app_info (XdpSessionDex *session);
 
 const char * xdp_session_dex_get_object_path (XdpSessionDex *session);
