@@ -5,6 +5,7 @@
 #include "config.h"
 
 #include "certificate.h"
+#include "certificate-handler.h"
 
 #include <string.h>
 
@@ -86,6 +87,7 @@ struct _XdpCertificate
 
   XdpContext *context;
   XdpDbusImplCertificate1 *impl;
+  CertificateHandler *handler;
   XdpSessionDexStore *sessions;
 };
 
@@ -110,6 +112,9 @@ struct _CertificateGrant
 
   XdpCertificate *certificate;
   XdpSessionDex *session;
+
+  gboolean handler_path;
+  uint64_t handler_generation;
 
   gboolean acquiring;
   gboolean acquired;
@@ -816,10 +821,10 @@ on_grant_expired (gpointer user_data)
 }
 
 static void
-on_impl_session_invalidated (XdpDbusImplCertificate1 *impl,
-                             const char                          *session_handle,
-                             const char                          *reason,
-                             gpointer                             user_data)
+on_impl_session_invalidated (GObject    *backend,
+                             const char *session_handle,
+                             const char *reason,
+                             gpointer    user_data)
 {
   XdpCertificate *certificate = XDP_CERTIFICATE (user_data);
   CertificateGrant *grant;
@@ -844,6 +849,14 @@ on_impl_name_owner_changed (GObject    *object,
   invalidate_grant (CERTIFICATE_GRANT (user_data), "backend_gone");
 }
 
+static void
+on_handler_gone (CertificateHandler *handler,
+                 CertificateGrant   *grant)
+{
+  if (grant->handler_generation != certificate_handler_get_generation (handler))
+    invalidate_grant (grant, "backend_gone");
+}
+
 static CertificateGrant *
 certificate_grant_new (XdpCertificate *certificate,
                        XdpSessionDex  *session)
@@ -852,6 +865,15 @@ certificate_grant_new (XdpCertificate *certificate,
 
   grant->certificate = certificate;
   grant->session = g_object_ref (session);
+
+  grant->handler_path = certificate->handler != NULL;
+  if (grant->handler_path)
+    {
+      grant->handler_generation = certificate_handler_get_generation (certificate->handler);
+      g_signal_connect_object (certificate->handler, "backend-gone",
+                               G_CALLBACK (on_handler_gone), grant, G_CONNECT_DEFAULT);
+      return grant;
+    }
 
   g_signal_connect_object (certificate->impl, "notify::g-name-owner",
                            G_CALLBACK (on_impl_name_owner_changed),
@@ -902,6 +924,8 @@ handle_create_session (XdpDbusCertificate1 *object,
     G_VARIANT_BUILDER_INIT (G_VARIANT_TYPE_VARDICT);
   g_autoptr(XdpRequestDex) request = NULL;
   g_autoptr(XdpSessionDex) session = NULL;
+  g_autoptr(XdpDbusHandlerCertificate1) handler_proxy = NULL;
+  uint64_t generation = 0;
   g_autoptr(GVariant) options = NULL;
   g_autoptr(GError) error = NULL;
 
@@ -910,7 +934,7 @@ handle_create_session (XdpDbusCertificate1 *object,
   request = dex_await_object (xdp_request_dex_new (certificate->context,
                                                    app_info,
                                                    G_DBUS_INTERFACE_SKELETON (object),
-                                                   G_DBUS_PROXY (certificate->impl),
+                                                   certificate->handler ? NULL : G_DBUS_PROXY (certificate->impl),
                                                    arg_options),
                               &error);
   if (!request)
@@ -927,10 +951,30 @@ handle_create_session (XdpDbusCertificate1 *object,
       return G_DBUS_METHOD_INVOCATION_HANDLED;
     }
 
+  if (certificate->handler)
+    {
+      generation = certificate_handler_get_generation (certificate->handler);
+      handler_proxy = certificate_handler_ref_proxy (certificate->handler, &error);
+      if (!handler_proxy)
+        {
+          g_auto(GVariantBuilder) failure =
+            G_VARIANT_BUILDER_INIT (G_VARIANT_TYPE_VARDICT);
+
+          xdp_dbus_certificate1_complete_create_session (
+            object, g_steal_pointer (&invocation), xdp_request_dex_get_object_path (request));
+          if (generation != certificate_handler_get_generation (certificate->handler) ||
+              g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CLOSED))
+            add_reason (&failure, "backend_gone");
+          xdp_request_dex_emit_response (request, XDG_DESKTOP_PORTAL_RESPONSE_OTHER,
+                                         g_variant_builder_end (&failure));
+          return G_DBUS_METHOD_INVOCATION_HANDLED;
+        }
+    }
+
   session = dex_await_object (xdp_session_dex_new (certificate->context,
                                                    app_info,
                                                    G_DBUS_INTERFACE_SKELETON (object),
-                                                   G_DBUS_PROXY (certificate->impl),
+                                                   handler_proxy ? G_DBUS_PROXY (handler_proxy) : G_DBUS_PROXY (certificate->impl),
                                                    arg_options),
                               &error);
   if (!session)
@@ -951,14 +995,28 @@ handle_create_session (XdpDbusCertificate1 *object,
       G_VARIANT_BUILDER_INIT (G_VARIANT_TYPE_VARDICT);
     XdgDesktopPortalResponseEnum response;
 
-    result = dex_await_boxed (
-      xdp_dbus_impl_certificate1_call_create_session_future (
-        certificate->impl,
-        xdp_request_dex_get_object_path (request),
-        xdp_session_dex_get_object_path (session),
-        xdp_app_info_get_id (app_info),
-        options),
-      &error);
+    if (certificate->handler)
+      {
+        g_autoptr(GVariant) reply = certificate_handler_run (
+          certificate->handler, generation, request, session, "CreateSession", NULL, options, &error);
+
+        if (xdp_request_dex_is_closed (request))
+          return G_DBUS_METHOD_INVOCATION_HANDLED;
+        if (reply)
+          {
+            result = g_new0 (XdpDbusImplCertificate1CreateSessionResult, 1);
+            g_variant_get (reply, "(u@a{sv})", &result->response, &result->results);
+          }
+      }
+    else
+      result = dex_await_boxed (
+        xdp_dbus_impl_certificate1_call_create_session_future (
+          certificate->impl,
+          xdp_request_dex_get_object_path (request),
+          xdp_session_dex_get_object_path (session),
+          xdp_app_info_get_id (app_info),
+          options),
+        &error);
 
     if (!result)
       {
@@ -969,6 +1027,8 @@ handle_create_session (XdpDbusCertificate1 *object,
       }
     else if (result->response != XDG_DESKTOP_PORTAL_RESPONSE_SUCCESS)
       {
+        if (certificate->handler)
+          forward_reason (&results_builder, result->results);
         response = checked_response (result->response);
       }
     else if (xdp_request_dex_is_closed (request))
@@ -1093,7 +1153,7 @@ handle_acquire_credential (XdpDbusCertificate1 *object,
   request = dex_await_object (xdp_request_dex_new (certificate->context,
                                                    app_info,
                                                    G_DBUS_INTERFACE_SKELETON (object),
-                                                   G_DBUS_PROXY (certificate->impl),
+                                                   grant->handler_path ? NULL : G_DBUS_PROXY (certificate->impl),
                                                    arg_options),
                               &error);
   if (!request)
@@ -1146,15 +1206,28 @@ handle_acquire_credential (XdpDbusCertificate1 *object,
       G_VARIANT_BUILDER_INIT (G_VARIANT_TYPE_VARDICT);
     XdgDesktopPortalResponseEnum response;
 
-    result = dex_await_boxed (
-      xdp_dbus_impl_certificate1_call_acquire_credential_future (
-        certificate->impl,
-        xdp_request_dex_get_object_path (request),
-        arg_session_handle,
-        xdp_app_info_get_id (app_info),
-        arg_parent_window,
-        options),
-      &error);
+    if (grant->handler_path)
+      {
+        g_autoptr(GVariant) reply = certificate_handler_run (
+          certificate->handler, grant->handler_generation, request, grant->session,
+          "Acquire", arg_parent_window, options, &error);
+
+        if (reply)
+          {
+            result = g_new0 (XdpDbusImplCertificate1AcquireCredentialResult, 1);
+            g_variant_get (reply, "(u@a{sv})", &result->response, &result->results);
+          }
+      }
+    else
+      result = dex_await_boxed (
+        xdp_dbus_impl_certificate1_call_acquire_credential_future (
+          certificate->impl,
+          xdp_request_dex_get_object_path (request),
+          arg_session_handle,
+          xdp_app_info_get_id (app_info),
+          arg_parent_window,
+          options),
+        &error);
 
     grant->acquiring = FALSE;
 
@@ -1299,7 +1372,7 @@ handle_sign (XdpDbusCertificate1 *object,
   request = dex_await_object (xdp_request_dex_new (certificate->context,
                                                    app_info,
                                                    G_DBUS_INTERFACE_SKELETON (object),
-                                                   G_DBUS_PROXY (certificate->impl),
+                                                   grant->handler_path ? NULL : G_DBUS_PROXY (certificate->impl),
                                                    arg_options),
                               &error);
   if (!request)
@@ -1344,19 +1417,41 @@ handle_sign (XdpDbusCertificate1 *object,
         return G_DBUS_METHOD_INVOCATION_HANDLED;
       }
 
-    result = dex_await_boxed (
-      xdp_dbus_impl_certificate1_call_sign_future (
-        certificate->impl,
-        xdp_request_dex_get_object_path (request),
-        arg_session_handle,
-        xdp_app_info_get_id (app_info),
-        arg_parent_window,
-        options),
-      &error);
+    if (grant->handler_path)
+      {
+        g_autoptr(GVariant) reply = certificate_handler_run (
+          certificate->handler, grant->handler_generation, request, grant->session,
+          "Sign", arg_parent_window, options, &error);
 
-    if (!session_is_current (certificate, grant, arg_session_handle,
-                             app_info) ||
-        !check_grant (grant, "sign", mechanism, &grant_error))
+        if (reply)
+          {
+            result = g_new0 (XdpDbusImplCertificate1SignResult, 1);
+            g_variant_get (reply, "(u@a{sv})", &result->response, &result->results);
+          }
+      }
+    else
+      result = dex_await_boxed (
+        xdp_dbus_impl_certificate1_call_sign_future (
+          certificate->impl,
+          xdp_request_dex_get_object_path (request),
+          arg_session_handle,
+          xdp_app_info_get_id (app_info),
+          arg_parent_window,
+          options),
+        &error);
+
+    if (grant->handler_path && xdp_request_dex_is_closed (request))
+      return G_DBUS_METHOD_INVOCATION_HANDLED;
+
+    if (grant->handler_path &&
+        grant->handler_generation != certificate_handler_get_generation (certificate->handler))
+      {
+        add_reason (&results_builder, "backend_gone");
+        response = XDG_DESKTOP_PORTAL_RESPONSE_OTHER;
+      }
+    else if (!session_is_current (certificate, grant, arg_session_handle,
+                                  app_info) ||
+             !check_grant (grant, "sign", mechanism, &grant_error))
       {
         add_reason (&results_builder, "grant_gone");
         response = XDG_DESKTOP_PORTAL_RESPONSE_OTHER;
@@ -1428,12 +1523,34 @@ handle_get_capabilities (XdpDbusCertificate1 *object,
   gboolean protected_authentication_path = FALSE;
   gboolean has_display = FALSE;
 
-  result = dex_await_boxed (
-    xdp_dbus_impl_certificate1_call_get_capabilities_future (
-      certificate->impl,
-      xdp_app_info_get_id (app_info),
-      g_variant_builder_end (&impl_options)),
-    &error);
+  if (certificate->handler)
+    {
+      g_autoptr(GVariant) backend = certificate_handler_get_capabilities (
+        certificate->handler, xdp_app_info_get_id (app_info), &error);
+
+      if (backend)
+        {
+          g_autoptr(XdpDbusImplCertificate1GetCapabilitiesResult) display = NULL;
+          GVariantDict dict;
+
+          display = dex_await_boxed (xdp_dbus_impl_certificate1_call_get_capabilities_future (
+            certificate->impl, xdp_app_info_get_id (app_info),
+            g_variant_builder_end (&impl_options)), NULL);
+          if (display)
+            g_variant_lookup (display->capabilities, "has_display", "b", &has_display);
+          g_variant_dict_init (&dict, backend);
+          g_variant_dict_insert (&dict, "has_display", "b", has_display);
+          result = g_new0 (XdpDbusImplCertificate1GetCapabilitiesResult, 1);
+          result->capabilities = g_variant_ref_sink (g_variant_dict_end (&dict));
+        }
+    }
+  else
+    result = dex_await_boxed (
+      xdp_dbus_impl_certificate1_call_get_capabilities_future (
+        certificate->impl,
+        xdp_app_info_get_id (app_info),
+        g_variant_builder_end (&impl_options)),
+      &error);
 
   if (!result)
     {
@@ -1492,6 +1609,7 @@ xdp_certificate_dispose (GObject *object)
 {
   XdpCertificate *certificate = XDP_CERTIFICATE (object);
 
+  g_clear_object (&certificate->handler);
   g_clear_object (&certificate->impl);
   g_clear_object (&certificate->sessions);
 
@@ -1525,9 +1643,17 @@ xdp_certificate_new (XdpContext                          *context,
 
   g_dbus_proxy_set_default_timeout (G_DBUS_PROXY (certificate->impl), G_MAXINT);
 
-  g_signal_connect_object (certificate->impl, "session-invalidated",
-                           G_CALLBACK (on_impl_session_invalidated),
-                           certificate, G_CONNECT_DEFAULT);
+  if (xdp_dbus_impl_certificate1_get_version (impl) >= 2)
+    {
+      certificate->handler = certificate_handler_new (xdp_context_get_connection (context), impl);
+      g_signal_connect_object (certificate->handler, "session-invalidated",
+                               G_CALLBACK (on_impl_session_invalidated),
+                               certificate, G_CONNECT_DEFAULT);
+    }
+  else
+    g_signal_connect_object (certificate->impl, "session-invalidated",
+                             G_CALLBACK (on_impl_session_invalidated),
+                             certificate, G_CONNECT_DEFAULT);
 
   xdp_dbus_certificate1_set_version (
     XDP_DBUS_CERTIFICATE1 (certificate), 1);

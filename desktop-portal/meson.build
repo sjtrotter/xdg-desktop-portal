@@ -98,6 +98,7 @@ xdg_desktop_portal_sources = files(
   'background.c',
   'camera.c',
   'certificate.c',
+  'certificate-handler.c',
   'clipboard.c',
   'credential.c',
   'dynamic-launcher.c',

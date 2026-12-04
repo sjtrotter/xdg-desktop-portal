@@ -232,6 +232,7 @@
         when the session closes during acquisition, and
         ``backend_protocol_error`` for a missing or mistyped required result
         or a grant with no permitted operations or mechanisms after filtering.
+        ``timeout`` means a dialog step expired.
         Other backend reasons are forwarded unchanged.
     -->
     <method name="AcquireCredential">

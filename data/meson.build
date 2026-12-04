@@ -88,6 +88,7 @@ background_monitor_sources = files(
 )
 
 portal_experimental_handler_sources = files(
+  'org.freedesktop.handler.portal.experimental.Certificate1.xml',
   'org.freedesktop.handler.portal.experimental.Credential.xml',
 )
 

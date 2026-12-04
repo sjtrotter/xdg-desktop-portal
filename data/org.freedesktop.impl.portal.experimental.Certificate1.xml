@@ -3,15 +3,24 @@
  SPDX-License-Identifier: LGPL-2.1-or-later
  SPDX-FileCopyrightText: Copyright © the xdg-desktop-portal contributors
 -->
+<!-- Transitional interface: version 1 is the card backend, version 2 the dialog impl.
+     See docs/IMPL-INTERFACE.md and the Certificate portal rework design. -->
 
 <node name="/" xmlns:doc="http://www.freedesktop.org/dbus/1.0/doc.dtd">
   <!--
       org.freedesktop.impl.portal.experimental.Certificate1:
       @short_description: Backend for the portal for certificates on security tokens
 
-      This interface provides certificate selection and consent dialogs,
-      handles PIN entry, and performs private key operations on the token.
-      Private keys and PINs must not cross this interface.
+      Version 1 serves CreateSession, AcquireCredential, Sign, GetCapabilities
+      and SessionInvalidated. Private keys and PINs do not cross version 1.
+      Version 2 serves only the dialog methods and GetCapabilities; it has no
+      card state. RequestPin returns a PIN file descriptor, never PIN bytes.
+      Unserved methods return a D-Bus error.
+
+      Every method requires the current owner of org.freedesktop.portal.Desktop.
+      The cached owner may reject; acceptance requires a fresh GetNameOwner.
+      Any owner change closes all dialogs and answers pending calls with response
+      2 and reason frontend_gone to their original sender, when still connected.
 
       The frontend supplies the allowed grant lifetime and the identity level
       of ``app_id``. The backend uses the identity level to display how much
@@ -191,7 +200,15 @@
         @options: Vardict with optional further information
         @capabilities: Vardict describing what the backend can do
 
-        Reports what the backend can do. No window is shown.
+        Reports what the implementation can do. No window is shown.
+        Version 2 ignores @app_id and @options and returns:
+
+        * ``has_display`` (``b``): GTK can display windows.
+        * ``version`` (``u``): impl interface version, 2 for the dialog impl.
+        * ``pin_prompt`` (``s``): system when the Gcr system prompter is
+          available, otherwise gtk (or the explicitly configured provider).
+
+        Version 1 retains the following card capabilities:
 
         The @capabilities vardict contains ``purposes`` (``as``),
         ``operations`` (``as``), ``mechanisms`` (``as``),
@@ -234,6 +251,179 @@
       <arg type="s" name="reason"/>
     </signal>
 
+    <!--
+        ChooseCertificate:
+        @handle: Object path for the impl Request exported while this call is pending
+        @dialog: Frontend-chosen key for a persistent window; not an exported object
+        @app_id: Application ID supplied by the frontend
+        @parent_window: Application window identifier, see :doc:`window-identifiers`
+        @view: Chooser view; keys and candidate keys are listed on handler Certificate1.Acquire
+        @response: 0 success, 1 user cancellation, 2 failure
+        @results: Result vardict, empty on cancellation
+
+        Version 2. Shows or updates one chooser per @dialog, using the view's
+        activation_token. A second call reuses the window after a stale choice.
+        Success results: ``candidate_id`` (``t``), the chosen opaque ID, and
+        ``revision`` (``t``), the revision the user saw.
+        Failure results: ``reason`` (``s``), no_display, invalid_request or
+        frontend_gone. Known view keys with wrong types fail invalid_request;
+        unknown keys are ignored. Older revisions are ignored.
+        The window survives a successful reply until CloseDialog, user dismissal
+        or owner change. Request.Close cancels a pending call and closes its window.
+        Only one call may be pending on a dialog; a different dialog kind or a
+        duplicate live Request returns response 2 with reason invalid_request.
+    -->
+    <method name="ChooseCertificate">
+      <arg type="o" name="handle" direction="in"/>
+      <arg type="o" name="dialog" direction="in"/>
+      <arg type="s" name="app_id" direction="in"/>
+      <arg type="s" name="parent_window" direction="in"/>
+      <arg type="a{sv}" name="view" direction="in"/>
+      <arg type="u" name="response" direction="out"/>
+      <arg type="a{sv}" name="results" direction="out"/>
+    </method>
+
+    <!--
+        UpdateChooser:
+        @dialog: Frontend-chosen chooser key
+        @view: Chooser view; keys and candidate keys are listed on handler Certificate1.Acquire
+
+        Version 2. Updates an existing chooser; unknown dialogs and older
+        revisions are ignored. Wrong-typed known keys return InvalidArgs.
+    -->
+    <method name="UpdateChooser">
+      <arg type="o" name="dialog" direction="in"/>
+      <arg type="a{sv}" name="view" direction="in"/>
+    </method>
+
+    <!--
+        RequestPin:
+        @handle: Object path for the impl Request exported while this call is pending
+        @dialog: Frontend-chosen key for a persistent window; not an exported object
+        @app_id: Application ID supplied by the frontend
+        @parent_window: Application window identifier, see :doc:`window-identifiers`
+        @view: PIN view; keys are listed on handler Certificate1.Sign
+        @response: 0 success, 1 user cancellation, 2 failure
+        @results: Result vardict, empty on cancellation
+
+        Version 2. Reuses the PIN window across entry rounds. Success results
+        contain ``pin`` (``h``), index 0 in a reply fd list with exactly one fd.
+        Write exactly the UTF-8 PIN, 1 to 511 bytes, without NUL or terminator.
+        With memfd_secret, ftruncate once to the PIN length, map shared, copy,
+        wipe the input buffer and unmap; write() cannot be used. Otherwise use
+        memfd_create(MFD_CLOEXEC | MFD_ALLOW_SEALING), write, and seal with
+        F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL, without F_SEAL_WRITE so the
+        handler can wipe it. Close the impl's fd after sending the reply.
+        On creation, sizing, mapping, writing or sealing failure, unmap and close all
+        resources, wipe the input buffer and return response 2 with ``reason``
+        (``s``) pin_transport; keep the dialog open without submitting a PIN.
+        Other failure reasons are invalid_request, no_display and frontend_gone.
+        protected_path must be false. Input length and NUL errors are shown
+        locally with the required or too_long status, without answering the call.
+        After success the window stays busy until a view update or another round.
+    -->
+    <method name="RequestPin">
+      <annotation name="org.gtk.GDBus.C.UnixFD" value="true"/>
+      <arg type="o" name="handle" direction="in"/>
+      <arg type="o" name="dialog" direction="in"/>
+      <arg type="s" name="app_id" direction="in"/>
+      <arg type="s" name="parent_window" direction="in"/>
+      <arg type="a{sv}" name="view" direction="in"/>
+      <arg type="u" name="response" direction="out"/>
+      <arg type="a{sv}" name="results" direction="out"/>
+    </method>
+
+    <!--
+        ShowPinPad:
+        @handle: Object path for the impl Request exported while this call is pending
+        @dialog: Frontend-chosen key for a persistent window; not an exported object
+        @app_id: Application ID supplied by the frontend
+        @parent_window: Application window identifier, see :doc:`window-identifiers`
+        @view: PIN view; keys are listed on handler Certificate1.Sign
+        @response: 0 success, 1 user cancellation, 2 failure
+        @results: Result vardict, empty on cancellation
+
+        Version 2. Returns response 0 once the reader instruction dialog is
+        shown. No success results. The frontend then notifies the handler that
+        the dialog is ready. Failure ``reason`` (``s``) may be invalid_request,
+        no_display or frontend_gone. protected_path must be true. The window remains
+        open after the reply; subsequent user cancellation emits DialogDismissed.
+    -->
+    <method name="ShowPinPad">
+      <arg type="o" name="handle" direction="in"/>
+      <arg type="o" name="dialog" direction="in"/>
+      <arg type="s" name="app_id" direction="in"/>
+      <arg type="s" name="parent_window" direction="in"/>
+      <arg type="a{sv}" name="view" direction="in"/>
+      <arg type="u" name="response" direction="out"/>
+      <arg type="a{sv}" name="results" direction="out"/>
+    </method>
+
+    <!--
+        ConfirmFinalTry:
+        @handle: Object path for the impl Request exported while this call is pending
+        @dialog: Frontend-chosen key for a persistent window; not an exported object
+        @view: Confirmation view, including PIN keys, listed on handler Certificate1.Sign
+        @response: 0 success, 1 user cancellation, 2 failure
+        @results: Result vardict, empty on cancellation
+
+        Version 2. Response 0 accepts the last attempt, 1 declines; both have
+        empty results. Failure ``reason`` (``s``) may be invalid_request,
+        no_display or frontend_gone. Uses the live PIN-pad window, or shows one first
+        for an unknown dialog. A typed-PIN dialog returns invalid_request.
+    -->
+    <method name="ConfirmFinalTry">
+      <arg type="o" name="handle" direction="in"/>
+      <arg type="o" name="dialog" direction="in"/>
+      <arg type="a{sv}" name="view" direction="in"/>
+      <arg type="u" name="response" direction="out"/>
+      <arg type="a{sv}" name="results" direction="out"/>
+    </method>
+
+    <!--
+        UpdateDialog:
+        @dialog: Frontend-chosen dialog key
+        @view: Chooser or PIN view, with keys listed on handler Certificate1.Acquire or Sign
+
+        Version 2. For choosers this is UpdateChooser; for PIN dialogs it updates
+        busy and status state. Unknown dialogs are ignored. Wrong-typed known
+        keys return InvalidArgs. Unknown view keys are ignored.
+    -->
+    <method name="UpdateDialog">
+      <arg type="o" name="dialog" direction="in"/>
+      <arg type="a{sv}" name="view" direction="in"/>
+    </method>
+
+    <!--
+        CloseDialog:
+        @dialog: Frontend-chosen dialog key
+
+        Version 2. Closes the window and answers any pending call with response
+        1 and empty results. Unknown dialogs succeed without action. A user dismissal
+        of a PIN window with no pending call emits DialogDismissed.
+    -->
+    <method name="CloseDialog">
+      <arg type="o" name="dialog" direction="in"/>
+    </method>
+
+    <!--
+        DialogDismissed:
+        @dialog: Frontend-chosen key of the dismissed PIN window
+
+        Version 2. Unicast only to the current frontend owner's unique name,
+        never broadcast. Emitted when the user closes or cancels a PIN window
+        with no pending call, including during login after RequestPin or
+        ShowPinPad returned. The frontend cancels the operation; core defers
+        cancellation during login and abandons a late success. The impl drops
+        the dialog after emitting; later updates and closes are ignored.
+        A dismissal with a pending call answers it with response 1 and emits
+        nothing. Chooser dismissal retains its existing quiet behavior.
+    -->
+    <signal name="DialogDismissed">
+      <arg type="o" name="dialog"/>
+    </signal>
+
+    <!-- version: 1 card backend; 2 dialog-only implementation. -->
     <property name="version" type="u" access="read"/>
   </interface>
 </node>
