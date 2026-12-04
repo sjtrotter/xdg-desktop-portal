@@ -91,6 +91,7 @@ tests = {
   'camera': {},
   'certificate': {},
   'certificate_handler': {},
+  'certificate_handler_pin': {},
   'clipboard': {},
   'credential': {},
   'documents': {},

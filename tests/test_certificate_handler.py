@@ -403,19 +403,6 @@ class TestCertificateHandler:
 
     @pytest.mark.parametrize(
         "template_params",
-        [{"certificate_handler": {"Sign": script(answer({"step": "pin"}))}}],
-    )
-    def test_sign_step_is_unsupported(self, portals, dbus_con):
-        intf = xdp.get_iface(dbus_con, INTERFACE)
-        session = create_session(dbus_con, intf)
-        assert acquire_credential(dbus_con, intf, session).response == 0
-        response = sign(dbus_con, intf, session)
-        assert response.response == 2
-        assert response.results == {"reason": "unsupported"}
-        assert len(wait_calls(xdp.get_mock_iface(dbus_con, HANDLER), "Cancel")) == 1
-
-    @pytest.mark.parametrize(
-        "template_params",
         [{"certificate_handler": {"Sign": script(answer(hold=True))}}],
     )
     def test_close_sign(self, portals, dbus_con):
