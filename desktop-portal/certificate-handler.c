@@ -6,12 +6,23 @@
 
 #include "certificate-handler.h"
 
+#include <gio/gunixfdlist.h>
+
 #include "xdp-app-info.h"
 #include "xdp-utils.h"
 
 /* The fixed service name is still open for discussion with upstream. */
 #define CERTIFICATE_HANDLER_NAME "org.freedesktop.impl.portal.desktop.certificate"
 #define CERTIFICATE_HANDLER_IFACE "org.freedesktop.handler.portal.experimental.Certificate1"
+#define CERTIFICATE_IMPL_IFACE "org.freedesktop.impl.portal.experimental.Certificate1"
+
+typedef enum
+{
+  DIALOG_NONE,
+  DIALOG_CHOOSER,
+  DIALOG_PIN,
+  DIALOG_PIN_PAD,
+} DialogKind;
 
 typedef struct
 {
@@ -30,8 +41,15 @@ typedef struct
   uint64_t instance;
   uint64_t token;
   char *dialog;
+  DialogKind dialog_kind;
+  gboolean pad_shown;
+  gboolean dismissed;
   char *impl_owner;
   gulong impl_owner_changed;
+  guint dismissed_subscription;
+  gulong session_closed;
+  CertificateHandlerCheck check;
+  gpointer check_data;
   GHashTable *events;
   DexPromise *updated;
   DexPromise *impl_error;
@@ -355,6 +373,143 @@ on_impl_owner_changed (GObject    *object,
                                              "Certificate dialog implementation changed"));
 }
 
+static void
+on_dialog_dismissed (GDBusConnection *connection,
+                     const char      *sender,
+                     const char      *path,
+                     const char      *interface,
+                     const char      *signal,
+                     GVariant        *parameters,
+                     gpointer         user_data)
+{
+  Operation *operation = user_data;
+  const char *dialog;
+
+  if (g_strcmp0 (sender, operation->impl_owner) != 0 ||
+      operation->generation != operation->handler->generation ||
+      !g_variant_is_of_type (parameters, G_VARIANT_TYPE ("(o)")))
+    return;
+
+  g_variant_get (parameters, "(&o)", &dialog);
+  if (g_strcmp0 (dialog, operation->dialog) != 0)
+    return;
+
+  operation->dismissed = TRUE;
+  if (dex_future_is_pending (DEX_FUTURE (operation->updated)))
+    dex_promise_resolve_boolean (operation->updated, TRUE);
+}
+
+static void
+on_operation_session_closed (XdpSessionDex *session,
+                             Operation     *operation)
+{
+  if (dex_future_is_pending (DEX_FUTURE (operation->updated)))
+    dex_promise_resolve_boolean (operation->updated, TRUE);
+}
+
+static void
+close_dialog (Operation *operation)
+{
+  if (!operation->dialog)
+    return;
+
+  dex_future_disown (dialog_call (operation, "CloseDialog",
+                                  g_variant_new ("(o)", operation->dialog), G_VARIANT_TYPE_UNIT));
+  g_clear_pointer (&operation->dialog, g_free);
+  operation->dialog_kind = DIALOG_NONE;
+  operation->pad_shown = FALSE;
+}
+
+static gboolean
+open_dialog (Operation  *operation,
+              DialogKind  kind)
+{
+  static uint64_t next_dialog;
+  CertificateHandler *handler = operation->handler;
+
+  if (!operation->impl_owner)
+    {
+      operation->impl_owner = g_dbus_proxy_get_name_owner (G_DBUS_PROXY (handler->impl));
+      if (!operation->impl_owner)
+        return FALSE;
+
+      operation->impl_owner_changed = g_signal_connect (
+        handler->impl, "notify::g-name-owner", G_CALLBACK (on_impl_owner_changed), operation);
+      operation->dismissed_subscription = g_dbus_connection_signal_subscribe (
+        handler->connection, operation->impl_owner, CERTIFICATE_IMPL_IFACE,
+        "DialogDismissed", DESKTOP_DBUS_PATH, NULL, G_DBUS_SIGNAL_FLAGS_NONE,
+        on_dialog_dismissed, operation, NULL);
+    }
+
+  if (operation->dialog_kind != kind)
+    close_dialog (operation);
+  if (!operation->dialog)
+    {
+      operation->dialog =
+        g_strdup_printf (DESKTOP_DBUS_PATH "/certificate/dialog/d%" G_GUINT64_FORMAT,
+                         ++next_dialog);
+      operation->dialog_kind = kind;
+    }
+
+  return TRUE;
+}
+
+static DexFuture *
+unix_fd_call (GDBusProxy  *proxy,
+              const char  *owner,
+              const char  *method,
+              GVariant    *parameters,
+              GUnixFDList *fds)
+{
+  return dex_dbus_connection_call_with_unix_fd_list (
+    g_dbus_proxy_get_connection (proxy), owner, DESKTOP_DBUS_PATH,
+    g_dbus_proxy_get_interface_name (proxy), method, parameters,
+    G_VARIANT_TYPE ("(ua{sv})"), G_DBUS_CALL_FLAGS_NO_AUTO_START, G_MAXINT, fds);
+}
+
+/* A completed fd-list call is a future set valued TRUE; its reply is at 0. */
+static GVariant *
+reply_variant (DexFuture  *future,
+               GError    **error)
+{
+  const GValue *value;
+
+  if (!DEX_IS_FUTURE_SET (future))
+    return dex_await_variant (dex_ref (future), error);
+
+  value = dex_future_set_get_value_at (DEX_FUTURE_SET (future), 0, error);
+  return value ? g_value_dup_variant (value) : NULL;
+}
+
+/* Empty the reply's list, including the reference retained by the future. */
+static GUnixFDList *
+take_reply_fds (DexFuture *call)
+{
+  const GValue *value = dex_future_set_get_value_at (DEX_FUTURE_SET (call), 1, NULL);
+  GUnixFDList *received = value ? g_value_get_object (value) : NULL;
+  g_autofree int *fds = NULL;
+  int n_fds;
+
+  if (!received)
+    return NULL;
+
+  fds = g_unix_fd_list_steal_fds (received, &n_fds);
+  return g_unix_fd_list_new_from_array (fds, n_fds);
+}
+
+static DexFuture *
+on_discard_fd_reply (DexFuture *future,
+                     gpointer   user_data)
+{
+  g_autoptr(GUnixFDList) fds = take_reply_fds (future);
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GVariant) reply = reply_variant (future, &error);
+
+  if (!reply)
+    return dex_future_new_for_error (g_steal_pointer (&error));
+  return dex_future_new_take_variant (g_steal_pointer (&reply));
+}
+
 static GVariant *
 answer (guint       response,
         const char *reason)
@@ -393,9 +548,30 @@ on_update_finished (DexFuture *future,
   return dex_future_new_true ();
 }
 
+/* A handler answer that ends the operation: no step, nonzero response, and
+ * not invalid_pin or stale_step, which answer one call only. */
+static GVariant *
+terminal_failure (DexFuture *call)
+{
+  g_autoptr(GVariant) reply = reply_variant (call, NULL);
+  g_autoptr(GVariant) results = NULL;
+  const char *reason = NULL;
+  guint response;
+
+  if (!reply)
+    return NULL;
+  g_variant_get (reply, "(u@a{sv})", &response, &results);
+  g_variant_lookup (results, "reason", "&s", &reason);
+  if (response == 0 || xdp_variant_contains_key (results, "step") ||
+      g_strcmp0 (reason, "invalid_pin") == 0 || g_strcmp0 (reason, "stale_step") == 0)
+    return NULL;
+  return g_steal_pointer (&reply);
+}
+
 static GVariant *
 wait_call (Operation  *operation,
            DexFuture  *call,
+           gboolean    handler_reply,
            GError    **error)
 {
   CertificateHandler *handler = operation->handler;
@@ -412,6 +588,19 @@ wait_call (Operation  *operation,
         return NULL;
       if (event && event->ended)
         return NULL;
+      if (operation->dismissed)
+        return NULL;
+      /* The handler's failure, such as token_removed, outranks a grant lost
+       * meanwhile; steps and successes still need the grant. */
+      if (handler_reply && !dex_future_is_pending (call))
+        {
+          GVariant *failure = terminal_failure (call);
+
+          if (failure)
+            return failure;
+        }
+      if (operation->check && !operation->check (operation->check_data))
+        return NULL;
       if (dex_future_is_rejected (DEX_FUTURE (operation->impl_error)))
         return NULL;
 
@@ -419,10 +608,12 @@ wait_call (Operation  *operation,
         {
           if (event->token == operation->token)
             {
-              g_autoptr(GVariant) view = chooser_view (event->view, NULL);
+              g_autoptr(GVariant) view = operation->dialog_kind == DIALOG_CHOOSER
+                ? chooser_view (event->view, NULL) : g_variant_ref (event->view);
               DexFuture *update;
 
-              update = dialog_call (operation, "UpdateChooser",
+              update = dialog_call (operation, operation->dialog_kind == DIALOG_CHOOSER
+                                      ? "UpdateChooser" : "UpdateDialog",
                                       g_variant_new ("(o@a{sv})", operation->dialog, view),
                                       G_VARIANT_TYPE_UNIT);
               dex_future_disown (dex_future_finally (
@@ -432,7 +623,7 @@ wait_call (Operation  *operation,
         }
 
       if (!dex_future_is_pending (call))
-        return dex_await_variant (dex_ref (call), error);
+        return reply_variant (call, error);
 
       if (dex_future_is_resolved (DEX_FUTURE (operation->updated)))
         {
@@ -514,27 +705,32 @@ abandon_call (Operation *operation,
 }
 
 GVariant *
-certificate_handler_run (CertificateHandler *handler,
-                         uint64_t            generation,
-                         XdpRequestDex      *request,
-                         XdpSessionDex      *session,
-                         const char         *method,
-                         const char         *parent_window,
-                         GVariant           *options,
-                         GError            **error)
+certificate_handler_run (CertificateHandler      *handler,
+                         uint64_t                 generation,
+                         XdpRequestDex           *request,
+                         XdpSessionDex           *session,
+                         const char              *method,
+                         const char              *parent_window,
+                         GVariant                *options,
+                         CertificateHandlerCheck  check,
+                         gpointer                 check_data,
+                         GError                 **error)
 {
-  static uint64_t next_dialog;
   g_autoptr(XdpDbusHandlerCertificate1) proxy = NULL;
   g_autoptr(DexFuture) call = NULL;
   g_autoptr(GVariant) reply = NULL;
+  g_autoptr(GVariant) pin_step = NULL;
   Operation operation = { 0 };
   const char *handle = xdp_request_dex_get_object_path (request);
   const char *session_handle = xdp_session_dex_get_object_path (session);
   const char *app_id = xdp_app_info_get_id (xdp_session_dex_get_app_info (session));
   gboolean acquire = g_str_equal (method, "Acquire");
+  gboolean sign = g_str_equal (method, "Sign");
   gboolean create = g_str_equal (method, "CreateSession");
   gboolean cancel = FALSE;
   gboolean handler_pending = TRUE;
+  gboolean submitted_pin = FALSE;
+  guint transport_failures = 0;
 
   if (generation != handler->generation)
     return answer (2, "backend_gone");
@@ -551,10 +747,15 @@ certificate_handler_run (CertificateHandler *handler,
   operation.request = request;
   operation.session = session;
   operation.generation = generation;
+  operation.check = check;
+  operation.check_data = check_data;
   operation.updated = dex_promise_new ();
   operation.impl_error = dex_promise_new ();
   operation.events = g_hash_table_new_full (g_int64_hash, g_int64_equal, g_free,
                                            (GDestroyNotify) operation_event_free);
+  if (check)
+    operation.session_closed = g_signal_connect (session, "session-closed",
+                                                  G_CALLBACK (on_operation_session_closed), &operation);
   g_hash_table_insert (handler->operations, (gpointer) handle, &operation);
 
   if (create)
@@ -573,11 +774,12 @@ certificate_handler_run (CertificateHandler *handler,
       g_autoptr(GVariant) view = NULL;
       const char *step = NULL;
       const char *reason = NULL;
+      DialogKind kind;
       guint response;
       uint64_t instance = 0;
       uint64_t candidate_id;
 
-      reply = wait_call (&operation, call, error);
+      reply = wait_call (&operation, call, TRUE, error);
       if (!reply)
         break;
       handler_pending = FALSE;
@@ -585,81 +787,160 @@ certificate_handler_run (CertificateHandler *handler,
       g_variant_lookup (results, "reason", "&s", &reason);
       if (g_strcmp0 (reason, "stale_step") == 0)
         goto protocol_error;
+      if (submitted_pin && response == 2 && g_strcmp0 (reason, "invalid_pin") == 0)
+        {
+          if (++transport_failures == 3)
+            goto no_display;
+          g_clear_pointer (&reply, g_variant_unref);
+          g_clear_pointer (&results, g_variant_unref);
+          reply = g_variant_ref (pin_step);
+          g_variant_get (reply, "(u@a{sv})", &response, &results);
+        }
+      else
+        transport_failures = 0;
+      submitted_pin = FALSE;
       if (!xdp_variant_contains_key (results, "step"))
         break;
-      if (!acquire)
-        {
-          g_clear_pointer (&reply, g_variant_unref);
-          reply = answer (2, "unsupported");
-          cancel = TRUE;
-          break;
-        }
+
       view = g_variant_lookup_value (results, "view", G_VARIANT_TYPE_VARDICT);
-      if (response != 0 || !g_variant_lookup (results, "step", "&s", &step) ||
-          !g_str_equal (step, "chooser") || !view ||
+      if (response != 0 || !g_variant_lookup (results, "step", "&s", &step) || !view ||
           !g_variant_lookup (results, "instance", "t", &instance) || !instance ||
           (operation.instance && operation.instance != instance) ||
           !g_variant_lookup (results, "token", "t", &operation.token) || !operation.token)
         goto protocol_error;
       operation.instance = instance;
 
-      if (!operation.dialog)
-        {
-          operation.impl_owner = g_dbus_proxy_get_name_owner (G_DBUS_PROXY (handler->impl));
-          if (!operation.impl_owner)
-            {
-              g_clear_pointer (&reply, g_variant_unref);
-              reply = answer (2, "no_display");
-              cancel = TRUE;
-              break;
-            }
-          operation.impl_owner_changed = g_signal_connect (
-            handler->impl, "notify::g-name-owner", G_CALLBACK (on_impl_owner_changed), &operation);
-          operation.dialog =
-            g_strdup_printf (DESKTOP_DBUS_PATH "/certificate/dialog/d%" G_GUINT64_FORMAT,
-                             ++next_dialog);
-        }
-      {
-        g_autoptr(GVariant) presented = chooser_view (view, options);
-
-        dex_clear (&call);
-        call = dialog_call (&operation, "ChooseCertificate",
-                              g_variant_new ("(ooss@a{sv})", handle, operation.dialog,
-                                             app_id, parent_window, presented),
-                              G_VARIANT_TYPE ("(ua{sv})"));
-      }
-      g_clear_pointer (&reply, g_variant_unref);
-      reply = wait_call (&operation, call, error);
-      if (!reply)
-        {
-          if (error && *error)
-            {
-              g_clear_error (error);
-              reply = answer (2, "no_display");
-              cancel = TRUE;
-            }
-          break;
-        }
-      g_clear_pointer (&results, g_variant_unref);
-      g_variant_get (reply, "(u@a{sv})", &response, &results);
-      if (response != 0)
-        {
-          g_clear_pointer (&reply, g_variant_unref);
-          reply = answer (response == 1 ? 1 : 2, response == 1 ? NULL : "no_display");
-          cancel = TRUE;
-          break;
-        }
-      if (!g_variant_lookup (results, "candidate_id", "t", &candidate_id))
+      if (acquire && g_str_equal (step, "chooser"))
+        kind = DIALOG_CHOOSER;
+      else if (sign && g_str_equal (step, "pin"))
+        kind = DIALOG_PIN;
+      else if (sign && (g_str_equal (step, "pin_pad") || g_str_equal (step, "confirm")))
+        kind = DIALOG_PIN_PAD;
+      else
         goto protocol_error;
 
-      dex_clear (&call);
-      call = handler_call (G_DBUS_PROXY (proxy), "Choose",
-                            g_variant_new ("(ott)", handle, operation.token, candidate_id),
-                            G_VARIANT_TYPE ("(ua{sv})"));
-      handler_pending = TRUE;
-      g_clear_pointer (&reply, g_variant_unref);
+      if (!open_dialog (&operation, kind))
+        goto no_display;
+      if (kind == DIALOG_PIN)
+        {
+          g_clear_pointer (&pin_step, g_variant_unref);
+          pin_step = g_variant_ref (reply);
+        }
+
+      for (;;)
+        {
+          g_autoptr(GUnixFDList) fds = NULL;
+          gboolean request_pin = kind == DIALOG_PIN;
+          gboolean confirm = g_str_equal (step, "confirm");
+
+          dex_clear (&call);
+          g_clear_pointer (&reply, g_variant_unref);
+          if (kind == DIALOG_CHOOSER)
+            {
+              g_autoptr(GVariant) presented = chooser_view (view, options);
+
+              call = dialog_call (&operation, "ChooseCertificate",
+                                    g_variant_new ("(ooss@a{sv})", handle, operation.dialog,
+                                                   app_id, parent_window, presented),
+                                    G_VARIANT_TYPE ("(ua{sv})"));
+            }
+          else if (request_pin)
+            call = unix_fd_call (G_DBUS_PROXY (handler->impl), operation.impl_owner, "RequestPin",
+                                   g_variant_new ("(ooss@a{sv})", handle, operation.dialog,
+                                                  app_id, parent_window, view), NULL);
+          else if (confirm)
+            call = dialog_call (&operation, "ConfirmFinalTry",
+                                  g_variant_new ("(oo@a{sv})", handle, operation.dialog, view),
+                                  G_VARIANT_TYPE ("(ua{sv})"));
+          else if (!operation.pad_shown)
+            call = dialog_call (&operation, "ShowPinPad",
+                                  g_variant_new ("(ooss@a{sv})", handle, operation.dialog,
+                                                 app_id, parent_window, view),
+                                  G_VARIANT_TYPE ("(ua{sv})"));
+          else
+            call = dex_future_new_take_variant (answer (0, NULL));
+
+          reply = wait_call (&operation, call, FALSE, error);
+          if (request_pin)
+            {
+              if (reply)
+                fds = take_reply_fds (call);
+              else
+                dex_future_disown (dex_future_finally (dex_ref (call), on_discard_fd_reply, NULL, NULL));
+            }
+          if (!reply)
+            {
+              if (error && *error)
+                goto no_display;
+              goto finished;
+            }
+          g_clear_pointer (&results, g_variant_unref);
+          g_variant_get (reply, "(u@a{sv})", &response, &results);
+          if (request_pin && response == 2 &&
+              g_variant_lookup (results, "reason", "&s", &reason) &&
+              g_str_equal (reason, "pin_transport"))
+            {
+              if (++transport_failures == 3)
+                goto no_display;
+              continue;
+            }
+          if (response != 0 && !(confirm && response == 1))
+            {
+              if (response != 1)
+                goto no_display;
+              g_clear_pointer (&reply, g_variant_unref);
+              reply = answer (1, NULL);
+              cancel = TRUE;
+              goto finished;
+            }
+
+          dex_clear (&call);
+          if (kind == DIALOG_CHOOSER)
+            {
+              if (!g_variant_lookup (results, "candidate_id", "t", &candidate_id))
+                goto protocol_error;
+              call = handler_call (G_DBUS_PROXY (proxy), "Choose",
+                                    g_variant_new ("(ott)", handle, operation.token, candidate_id),
+                                    G_VARIANT_TYPE ("(ua{sv})"));
+            }
+          else if (request_pin)
+            {
+              int index;
+
+              if (!fds || g_unix_fd_list_get_length (fds) != 1 ||
+                  !g_variant_lookup (results, "pin", "h", &index) || index != 0)
+                {
+                  if (++transport_failures == 3)
+                    goto no_display;
+                  continue;
+                }
+
+              /* No await between taking the descriptors and sending them. */
+              call = dex_future_finally (
+                unix_fd_call (G_DBUS_PROXY (proxy), g_dbus_proxy_get_name (G_DBUS_PROXY (proxy)),
+                              "SubmitPin", g_variant_new ("(oth)", handle, operation.token, 0), fds),
+                on_discard_fd_reply, NULL, NULL);
+              g_clear_object (&fds);
+              submitted_pin = TRUE;
+            }
+          else if (confirm)
+            call = handler_call (G_DBUS_PROXY (proxy), "Confirm",
+                                  g_variant_new ("(otb)", handle, operation.token, response == 0),
+                                  G_VARIANT_TYPE ("(ua{sv})"));
+          else
+            {
+              operation.pad_shown = TRUE;
+              call = handler_call (G_DBUS_PROXY (proxy), "Ready",
+                                    g_variant_new ("(ot)", handle, operation.token),
+                                    G_VARIANT_TYPE ("(ua{sv})"));
+            }
+          handler_pending = TRUE;
+          g_clear_pointer (&reply, g_variant_unref);
+          break;
+        }
     }
 
+ finished:
   if (!reply)
     {
       OperationEvent *event = g_hash_table_lookup (operation.events, &operation.instance);
@@ -670,6 +951,7 @@ certificate_handler_run (CertificateHandler *handler,
         {
           g_clear_error (error);
           reply = answer (2, "backend_gone");
+          cancel = TRUE;
           xdp_session_dex_end (session);
         }
       else if (xdp_request_dex_is_closed (request))
@@ -679,12 +961,20 @@ certificate_handler_run (CertificateHandler *handler,
           g_clear_error (error);
           reply = g_variant_ref (event->ended);
         }
-      else if (dex_future_is_rejected (DEX_FUTURE (operation.impl_error)))
+      else if (operation.dismissed)
         {
           g_clear_error (error);
-          reply = answer (2, "no_display");
+          reply = answer (1, NULL);
           cancel = TRUE;
         }
+      else if (check && !check (check_data))
+        {
+          g_clear_error (error);
+          reply = answer (2, "grant_gone");
+          cancel = TRUE;
+        }
+      else if (dex_future_is_rejected (DEX_FUTURE (operation.impl_error)))
+        goto no_display;
       else
         cancel = !create;
     }
@@ -696,17 +986,25 @@ certificate_handler_run (CertificateHandler *handler,
   if (cancel)
     dex_future_disown (handler_call (G_DBUS_PROXY (proxy), "Cancel",
                                      g_variant_new ("(o)", handle), G_VARIANT_TYPE_UNIT));
-  if (operation.dialog)
-    dex_future_disown (dialog_call (&operation, "CloseDialog",
-                                     g_variant_new ("(o)", operation.dialog), G_VARIANT_TYPE_UNIT));
+  close_dialog (&operation);
+  if (operation.dismissed_subscription)
+    g_dbus_connection_signal_unsubscribe (handler->connection, operation.dismissed_subscription);
   if (operation.impl_owner_changed)
     g_signal_handler_disconnect (handler->impl, operation.impl_owner_changed);
+  if (operation.session_closed)
+    g_signal_handler_disconnect (session, operation.session_closed);
   g_free (operation.impl_owner);
-  g_free (operation.dialog);
   g_hash_table_unref (operation.events);
   dex_clear (&operation.updated);
   dex_clear (&operation.impl_error);
   return g_steal_pointer (&reply);
+
+ no_display:
+  g_clear_error (error);
+  g_clear_pointer (&reply, g_variant_unref);
+  reply = answer (2, "no_display");
+  cancel = TRUE;
+  goto out;
 
  protocol_error:
   g_clear_pointer (&reply, g_variant_unref);

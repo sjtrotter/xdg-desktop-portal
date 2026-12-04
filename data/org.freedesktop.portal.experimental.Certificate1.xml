@@ -330,7 +330,8 @@
 
         A non-zero response carries an optional ``reason`` (``s``): the portal
         emits ``grant_gone`` as above and ``backend_protocol_error`` when the
-        backend answered ``0`` without a signature.
+        backend answered ``0`` without a signature. ``timeout`` means a dialog
+        step expired.
     -->
     <method name="Sign">
       <arg type="o" name="session_handle" direction="in"/>

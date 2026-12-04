@@ -998,7 +998,8 @@ handle_create_session (XdpDbusCertificate1 *object,
     if (certificate->handler)
       {
         g_autoptr(GVariant) reply = certificate_handler_run (
-          certificate->handler, generation, request, session, "CreateSession", NULL, options, &error);
+          certificate->handler, generation, request, session, "CreateSession", NULL, options,
+          NULL, NULL, &error);
 
         if (xdp_request_dex_is_closed (request))
           return G_DBUS_METHOD_INVOCATION_HANDLED;
@@ -1210,7 +1211,7 @@ handle_acquire_credential (XdpDbusCertificate1 *object,
       {
         g_autoptr(GVariant) reply = certificate_handler_run (
           certificate->handler, grant->handler_generation, request, grant->session,
-          "Acquire", arg_parent_window, options, &error);
+          "Acquire", arg_parent_window, options, NULL, NULL, &error);
 
         if (reply)
           {
@@ -1329,6 +1330,25 @@ handle_acquire_credential (XdpDbusCertificate1 *object,
   return G_DBUS_METHOD_INVOCATION_HANDLED;
 }
 
+typedef struct
+{
+  XdpCertificate *certificate;
+  CertificateGrant *grant;
+  const char *mechanism;
+} SignGrantCheck;
+
+static gboolean
+sign_grant_is_current (gpointer user_data)
+{
+  SignGrantCheck *check = user_data;
+  XdpSessionDex *session = check->grant->session;
+
+  return session_is_current (check->certificate, check->grant,
+                              xdp_session_dex_get_object_path (session),
+                              xdp_session_dex_get_app_info (session)) &&
+         check_grant (check->grant, "sign", check->mechanism, NULL);
+}
+
 static gboolean
 handle_sign (XdpDbusCertificate1 *object,
              GDBusMethodInvocation           *invocation,
@@ -1419,9 +1439,10 @@ handle_sign (XdpDbusCertificate1 *object,
 
     if (grant->handler_path)
       {
+        SignGrantCheck check = { certificate, grant, mechanism };
         g_autoptr(GVariant) reply = certificate_handler_run (
           certificate->handler, grant->handler_generation, request, grant->session,
-          "Sign", arg_parent_window, options, &error);
+          "Sign", arg_parent_window, options, sign_grant_is_current, &check, &error);
 
         if (reply)
           {
@@ -1448,6 +1469,13 @@ handle_sign (XdpDbusCertificate1 *object,
       {
         add_reason (&results_builder, "backend_gone");
         response = XDG_DESKTOP_PORTAL_RESPONSE_OTHER;
+      }
+    /* The handler's own failure, such as token_removed, outranks grant_gone. */
+    else if (grant->handler_path && result &&
+             result->response != XDG_DESKTOP_PORTAL_RESPONSE_SUCCESS)
+      {
+        forward_reason (&results_builder, result->results);
+        response = checked_response (result->response);
       }
     else if (!session_is_current (certificate, grant, arg_session_handle,
                                   app_info) ||

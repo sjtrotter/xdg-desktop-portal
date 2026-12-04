@@ -20,14 +20,18 @@ uint64_t certificate_handler_get_generation (CertificateHandler *handler);
 XdpDbusHandlerCertificate1 * certificate_handler_ref_proxy (CertificateHandler  *handler,
                                                             GError             **error);
 
-GVariant * certificate_handler_run (CertificateHandler *handler,
-                                    uint64_t            generation,
-                                    XdpRequestDex      *request,
-                                    XdpSessionDex      *session,
-                                    const char         *method,
-                                    const char         *parent_window,
-                                    GVariant           *options,
-                                    GError            **error);
+typedef gboolean (*CertificateHandlerCheck) (gpointer user_data);
+
+GVariant * certificate_handler_run (CertificateHandler      *handler,
+                                    uint64_t                 generation,
+                                    XdpRequestDex           *request,
+                                    XdpSessionDex           *session,
+                                    const char              *method,
+                                    const char              *parent_window,
+                                    GVariant                *options,
+                                    CertificateHandlerCheck  check,
+                                    gpointer                 check_data,
+                                    GError                 **error);
 
 GVariant * certificate_handler_get_capabilities (CertificateHandler  *handler,
                                                  const char          *app_id,
