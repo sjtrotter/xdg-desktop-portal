@@ -319,8 +319,8 @@
 
         Reports ``purposes`` (``as``: client_auth, signing, email, ssh),
         ``operations`` (``as``: sign), ``mechanisms`` (``as``: available signing
-        mechanisms), and ``protected_authentication_path`` (``b``: a token has a
-        PIN pad). Service display availability is excluded.
+        mechanisms), and ``protected_authentication_path`` (``b``: the service
+        drives PIN-pad readers). Service display availability is excluded.
     -->
     <method name="GetCapabilities">
       <arg type="s" name="app_id" direction="in"/>
